@@ -9,7 +9,6 @@ publish.workspace = true
 naraya-core = { path = "../naraya-core" }
 naraya-assets = { path = "../naraya-assets" }
 naraya-storage = { path = "../naraya-storage" }
-naraya-agent = { path = "../naraya-agent" }
 naraya-translator = { path = "../naraya-translator" }
 naraya-provider = { path = "../naraya-provider" }
 naraya-workflow = { path = "../naraya-workflow" }

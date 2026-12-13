@@ -117,7 +117,7 @@ impl WorkflowPlanner {
 
         // 1. InputAssetResolver: TI2V 5B menerima 1 slot gambar awal.
         let prod_img = product.image_paths[0].clone();
-        let include_naraya = spec.brief.instruction.to_lowercase().contains("naraya");
+        let include_naraya = spec.naraya.identity_locked;
         let keyframe = if include_naraya {
             warnings.push(
                 "TI2V 5B mendukung 1 gambar awal: Product + Naraya perlu dikomposisikan menjadi 1 keyframe."
@@ -297,5 +297,22 @@ mod tests {
         assert_eq!(compiled.height, 704);
         assert!(matches!(compiled.keyframe, ResolvedKeyframe::ComposedProductAndNaraya { .. }));
         assert!(compiled.warnings.len() >= 2);
+    }
+
+    #[test]
+    fn locked_naraya_reference_is_included_even_when_prompt_omits_her_name() {
+        let spec = sample_job(2, "480P", "Close-up product showcase");
+        let compiled =
+            WorkflowPlanner::translate(&spec, GenerationPath::Quality, AttentionBackend::Sdpa)
+                .expect("locked identity reference should be included");
+
+        assert!(matches!(
+            compiled.keyframe,
+            ResolvedKeyframe::ComposedProductAndNaraya {
+                ref naraya_face_ref,
+                requires_composite: true,
+                ..
+            } if naraya_face_ref == "naraya-tile.png"
+        ));
     }
 }

@@ -1885,7 +1885,6 @@ dependencies = [
  "eframe",
  "egui_extras",
  "image",
- "naraya-agent",
  "naraya-assets",
  "naraya-core",
  "naraya-provider",
