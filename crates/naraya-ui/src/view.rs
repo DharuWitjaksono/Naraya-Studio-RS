@@ -1,6 +1,7 @@
 //! Fokus eksklusif pada Marketing Studio (AI Video & AI Agent), tanpa elemen di luar scope Blueprint.
 use crate::state::{HistoryFilter, Mode, UiState};
 use crate::theme;
+use naraya_translator::PHANTOM_1_3B_MODEL_ID;
 use eframe::egui::{
     self, Align, Button, Frame, Layout, Margin, RichText, Rounding, Stroke, Vec2,
 };
@@ -789,6 +790,45 @@ fn draw_modals(ctx: &egui::Context, st: &mut UiState) {
                             st.show_model_modal = false;
                         }
                     }
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Reference profile")
+                        .size(12.5)
+                        .strong()
+                        .color(theme::TEXT_STRONG),
+                );
+                let phantom_installed = st
+                    .installed_models
+                    .iter()
+                    .any(|model| model.id.to_ascii_lowercase().contains("phantom"));
+                let phantom_selected = st
+                    .selected_model
+                    .as_deref()
+                    .is_some_and(|model| model.to_ascii_lowercase().contains("phantom"));
+                if ui
+                    .selectable_label(phantom_selected, "Phantom 1.3B - Naraya + Product references")
+                    .clicked()
+                {
+                    st.selected_model = Some(PHANTOM_1_3B_MODEL_ID.into());
+                }
+                ui.label(
+                    RichText::new(
+                        "A lower-memory reference profile intended for MMGP on 8 GB GPUs. Actual VRAM use depends on resolution and settings; verify on the target GPU.",
+                    )
+                    .size(10.5)
+                    .color(theme::TEXT_MUTED),
+                );
+                if !phantom_installed {
+                    ui.label(
+                        RichText::new(
+                            "Phantom 1.3B checkpoint is not installed. Install it in WanGP before generating.",
+                        )
+                        .size(10.5)
+                        .color(theme::ACCENT_WARN),
+                    );
                 }
             });
         if !open {

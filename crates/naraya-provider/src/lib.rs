@@ -218,16 +218,21 @@ impl WanGpProvider {
         }
 
         let ckpts = root.join("ckpts");
-        validate_required_weights(&ckpts, self.audio.as_ref().is_some_and(|a| a.sfx_enabled))?;
+        validate_required_weights(
+            &ckpts,
+            job.path,
+            self.audio.as_ref().is_some_and(|a| a.sfx_enabled),
+        )?;
 
-        if let ResolvedKeyframe::ComposedProductAndNaraya {
-            naraya_face_ref, ..
+        if let ResolvedKeyframe::ProductAndNarayaReferences {
+            naraya_identity_path,
+            ..
         } = &job.keyframe
         {
-            let path = resolve_input_path(naraya_face_ref);
+            let path = resolve_input_path(naraya_identity_path);
             if !path.is_file() {
                 return Err(NarayaError::Provider(format!(
-                    "video referensi Naraya tidak ditemukan: {}. Pastikan assets/naraya/naraya-reference.mp4 tersedia di folder aplikasi.",
+                    "gambar referensi identitas Naraya tidak ditemukan: {}. Pastikan naraya-tile.png tersedia di folder aplikasi.",
                     path.display()
                 )));
             }
@@ -284,28 +289,17 @@ impl WanGpProvider {
 }
 
 /// Menghasilkan konten JSON settings kompatibel dengan `wgp.py --process <file.json>`.
-pub fn build_settings_json(job: &CompiledWanGpJob, audio: Option<&AudioSpec>) -> String {
+pub fn build_settings_json(
+    job: &CompiledWanGpJob,
+    audio: Option<&AudioSpec>,
+) -> Result<String, NarayaError> {
     let model_type = match job.path {
         naraya_translator::GenerationPath::Quality => "ti2v_2_2",
         naraya_translator::GenerationPath::FastWan => "ti2v_2_2_fastwan",
-    };
-    let (image_start, reference_video, image_prompt_type) = match &job.keyframe {
-        ResolvedKeyframe::ProductOnly { product_image_path } => {
-            (product_image_path.as_str(), None, "S")
-        }
-        ResolvedKeyframe::ComposedProductAndNaraya {
-            product_image_path,
-            naraya_face_ref,
-            ..
-        } => (
-            product_image_path.as_str(),
-            Some(naraya_face_ref.as_str()),
-            "SV",
-        ),
+        naraya_translator::GenerationPath::Phantom13B => "phantom_1.3B",
     };
     let negative_prompt = "face drift, deformed face, distorted eyes, blurry face, watermark";
     let resolution = format!("{}x{}", job.width, job.height);
-    let image_start = resolve_input_path(image_start);
 
     let mut fields = vec![
         format!("  \"model_type\": \"{}\"", json_escape(model_type)),
@@ -313,14 +307,6 @@ pub fn build_settings_json(job: &CompiledWanGpJob, audio: Option<&AudioSpec>) ->
         format!(
             "  \"negative_prompt\": \"{}\"",
             json_escape(negative_prompt)
-        ),
-        format!(
-            "  \"image_prompt_type\": \"{}\"",
-            json_escape(image_prompt_type)
-        ),
-        format!(
-            "  \"image_start\": \"{}\"",
-            json_escape(&image_start.to_string_lossy())
         ),
         format!("  \"resolution\": \"{}\"", json_escape(&resolution)),
         format!("  \"video_length\": {}", job.video_length_frames),
@@ -331,12 +317,52 @@ pub fn build_settings_json(job: &CompiledWanGpJob, audio: Option<&AudioSpec>) ->
         format!("  \"batch_size\": {}", job.batch_size),
     ];
 
-    if let Some(video) = reference_video {
-        let video = resolve_input_path(video);
-        fields.push(format!(
-            "  \"video_source\": \"{}\"",
-            json_escape(&video.to_string_lossy())
-        ));
+    match (job.path, &job.keyframe) {
+        (
+            naraya_translator::GenerationPath::Phantom13B,
+            ResolvedKeyframe::ProductAndNarayaReferences {
+                product_image_path,
+                naraya_identity_path,
+            },
+        ) => {
+            let naraya = resolve_input_path(naraya_identity_path);
+            let product = resolve_input_path(product_image_path);
+            fields.push("  \"video_prompt_type\": \"I\"".into());
+            fields.push(format!(
+                "  \"image_refs\": [\"{}\", \"{}\"]",
+                json_escape(&naraya.to_string_lossy()),
+                json_escape(&product.to_string_lossy())
+            ));
+        }
+        (
+            naraya_translator::GenerationPath::Phantom13B,
+            ResolvedKeyframe::ProductOnly { .. },
+        ) => {
+            return Err(NarayaError::InvalidInput(
+                "Phantom 1.3B memerlukan referensi gambar Naraya dan Product_01.".into(),
+            ));
+        }
+        (
+            naraya_translator::GenerationPath::Quality
+            | naraya_translator::GenerationPath::FastWan,
+            ResolvedKeyframe::ProductOnly { product_image_path },
+        ) => {
+            let image_start = resolve_input_path(product_image_path);
+            fields.push("  \"image_prompt_type\": \"S\"".into());
+            fields.push(format!(
+                "  \"image_start\": \"{}\"",
+                json_escape(&image_start.to_string_lossy())
+            ));
+        }
+        (
+            naraya_translator::GenerationPath::Quality
+            | naraya_translator::GenerationPath::FastWan,
+            ResolvedKeyframe::ProductAndNarayaReferences { .. },
+        ) => {
+            return Err(NarayaError::InvalidInput(
+                "TI2V 5B tidak mendukung referensi Naraya dan produk sebagai pasangan subjek. Pilih profil Phantom 1.3B di Model Manager; jangan gunakan product photo sebagai Start Image dengan video Naraya.".into(),
+            ));
+        }
     }
 
     if let Some(a) = audio {
@@ -351,7 +377,7 @@ pub fn build_settings_json(job: &CompiledWanGpJob, audio: Option<&AudioSpec>) ->
         }
     }
 
-    format!("{{\n{}\n}}\n", fields.join(",\n"))
+    Ok(format!("{{\n{}\n}}\n", fields.join(",\n")))
 }
 
 fn resolve_input_path(path: &str) -> PathBuf {
@@ -365,15 +391,23 @@ fn resolve_input_path(path: &str) -> PathBuf {
     }
 }
 
-fn validate_required_weights(ckpts: &Path, require_mmaudio: bool) -> Result<(), NarayaError> {
-    let requirements = [
-        ("Wan 2.2 TI2V", &["ti2v", "wan2.2", "wan2_2"][..]),
-        ("UMT5 text encoder", &["umt5"][..]),
-        ("Wan VAE", &["vae"][..]),
-    ];
-    let mut complete = vec![false; requirements.len() + usize::from(require_mmaudio)];
-    let mut incomplete = vec![false; complete.len()];
+fn validate_required_weights(
+    ckpts: &Path,
+    path: naraya_translator::GenerationPath,
+    require_mmaudio: bool,
+) -> Result<(), NarayaError> {
+    let (model_label, model_markers) = match path {
+        naraya_translator::GenerationPath::Phantom13B => {
+            ("Phantom 1.3B", &["phantom_1.3b"][..])
+        }
+        naraya_translator::GenerationPath::Quality
+        | naraya_translator::GenerationPath::FastWan => {
+            ("Wan 2.2 TI2V", &["ti2v", "wan2.2", "wan2_2"][..])
+        }
+    };
     let mut pending = vec![ckpts.to_path_buf()];
+    let mut files = Vec::new();
+    let mut blocked_downloads = Vec::new();
 
     while let Some(dir) = pending.pop() {
         let entries = std::fs::read_dir(&dir).map_err(|error| {
@@ -405,75 +439,77 @@ fn validate_required_weights(ckpts: &Path, require_mmaudio: bool) -> Result<(), 
             }
 
             let lower = path.to_string_lossy().to_ascii_lowercase();
-            let is_incomplete = lower.ends_with(".incomplete");
-            let is_weight = is_weight_file(&lower);
-            for (index, (_, markers)) in requirements.iter().enumerate() {
-                if markers.iter().any(|marker| lower.contains(marker)) {
-                    if is_incomplete {
-                        incomplete[index] = true;
-                    } else if is_weight {
-                        let metadata = std::fs::metadata(&path).map_err(|error| {
-                            NarayaError::Provider(format!(
-                                "gagal memeriksa ukuran file model {}: {error}",
-                                path.display()
-                            ))
-                        })?;
-                        if metadata.len() > 0 {
-                            complete[index] = true;
-                        }
-                    }
-                }
+            if lower.ends_with(".incomplete") || lower.ends_with(".lock") {
+                blocked_downloads.push(path);
+                continue;
             }
-            if require_mmaudio && lower.contains("mmaudio") {
-                let index = requirements.len();
-                if is_incomplete {
-                    incomplete[index] = true;
-                } else if is_weight {
-                    let metadata = std::fs::metadata(&path).map_err(|error| {
-                        NarayaError::Provider(format!(
-                            "gagal memeriksa ukuran file model {}: {error}",
-                            path.display()
-                        ))
-                    })?;
-                    if metadata.len() > 0 {
-                        complete[index] = true;
-                    }
-                }
-            }
+            let metadata = std::fs::metadata(&path).map_err(|error| {
+                NarayaError::Provider(format!(
+                    "gagal memeriksa ukuran file checkpoint {}: {error}",
+                    path.display()
+                ))
+            })?;
+            files.push((path, metadata.len()));
         }
     }
 
+    if !blocked_downloads.is_empty() {
+        let paths = blocked_downloads
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(NarayaError::Provider(format!(
+            "Unduhan checkpoint WanGP belum selesai atau masih terkunci: {paths}. Tunggu atau batalkan unduhan aktif, lalu coba Generate lagi."
+        )));
+    }
+
+    let required_model_exists = files.iter().any(|(file, size)| {
+        *size > 0
+            && is_weight_file(&file.to_string_lossy().to_ascii_lowercase())
+            && model_markers
+                .iter()
+                .any(|marker| file.to_string_lossy().to_ascii_lowercase().contains(marker))
+    });
     let mut missing = Vec::new();
-    for (index, (label, _)) in requirements.iter().enumerate() {
-        if !complete[index] {
-            missing.push(format!(
-                "{label}{}",
-                if incomplete[index] {
-                    " (unduhan .incomplete)"
-                } else {
-                    " (belum terpasang)"
-                }
-            ));
+    if !required_model_exists {
+        missing.push(format!("{model_label} (belum terpasang atau kosong)"));
+    }
+
+    for (label, marker) in [
+        ("UMT5 text encoder", "umt5"),
+        ("Wan VAE", "vae"),
+    ] {
+        if !files.iter().any(|(file, size)| {
+            *size > 0
+                && is_weight_file(&file.to_string_lossy().to_ascii_lowercase())
+                && file
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(marker)
+        }) {
+            missing.push(format!("{label} (belum terpasang atau kosong)"));
         }
     }
+
     if require_mmaudio {
-        let index = requirements.len();
-        if !complete[index] {
-            missing.push(format!(
-                "MMAudio{}",
-                if incomplete[index] {
-                    " (unduhan .incomplete)"
-                } else {
-                    " (belum terpasang)"
-                }
-            ));
+        for required in ["synchformer_state_dict.pth", "v1-44.pth"] {
+            if !files.iter().any(|(file, size)| {
+                *size > 0
+                    && file
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case(required))
+            }) {
+                missing.push(format!("MMAudio {required} (belum terpasang atau kosong)"));
+            }
         }
     }
     if missing.is_empty() {
         Ok(())
     } else {
         Err(NarayaError::Provider(format!(
-            "Model WanGP belum siap di {}: {}. Lengkapi atau ulangi unduhan melalui Model Manager WanGP, lalu coba Generate lagi.",
+            "Model WanGP belum siap di {}: {}. Lengkapi atau ulangi unduhan di WanGP, lalu coba Generate lagi.",
             ckpts.display(),
             missing.join(", ")
         )))
@@ -483,7 +519,7 @@ fn validate_required_weights(ckpts: &Path, require_mmaudio: bool) -> Result<(), 
 fn is_weight_file(path: &str) -> bool {
     [".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf"]
         .iter()
-        .any(|ext| path.ends_with(ext) || path.ends_with(&format!("{ext}.incomplete")))
+        .any(|ext| path.ends_with(ext))
 }
 
 fn json_escape(s: &str) -> String {
@@ -514,6 +550,7 @@ impl VideoProvider<CompiledWanGpJob> for WanGpProvider {
         cancel: &dyn CancelToken,
     ) -> Result<VideoResult, NarayaError> {
         self.validate_preflight(plan)?;
+        let json = build_settings_json(plan, self.audio.as_ref())?;
         std::fs::create_dir_all(&self.output_dir).map_err(|e| {
             NarayaError::Provider(format!("gagal membuat folder output: {e}"))
         })?;
@@ -522,7 +559,6 @@ impl VideoProvider<CompiledWanGpJob> for WanGpProvider {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let settings_path = self.output_dir.join(format!("wangp_job_{ts}.json"));
-        let json = build_settings_json(plan, self.audio.as_ref());
         std::fs::write(&settings_path, json).map_err(|e| {
             NarayaError::Provider(format!("gagal menulis settings WanGP: {e}"))
         })?;
@@ -845,7 +881,7 @@ mod tests {
             sfx_prompt: "botol dibuka pelan".into(),
             sfx_balance_pct: 20,
         };
-        let json = build_settings_json(&job, Some(&audio));
+        let json = build_settings_json(&job, Some(&audio)).unwrap();
         assert!(json.contains("\"model_type\": \"ti2v_2_2\""));
         assert!(json.contains("\"image_prompt_type\": \"S\""));
         assert!(json.contains("\"force_fps\": \"24\""));
@@ -856,23 +892,39 @@ mod tests {
     }
 
     #[test]
-    fn settings_pass_locked_naraya_video_and_product_as_supported_inputs() {
+    fn phantom_settings_use_image_refs_and_never_ti2v_start_or_video_inputs() {
         let mut job = sample_compiled_job();
-        job.keyframe = ResolvedKeyframe::ComposedProductAndNaraya {
+        job.path = GenerationPath::Phantom13B;
+        job.keyframe = ResolvedKeyframe::ProductAndNarayaReferences {
             product_image_path: r"C:\assets\serum.png".into(),
-            naraya_face_ref: r"assets\naraya\naraya-reference.mp4".into(),
-            requires_composite: true,
+            naraya_identity_path: r"C:\repo\crates\naraya-ui\assets\naraya-tile.png".into(),
         };
-        let json = build_settings_json(&job, None);
+        let json = build_settings_json(&job, None).unwrap();
 
-        assert!(json.contains("\"image_prompt_type\": \"SV\""));
-        assert!(json.contains("\"image_start\": \"C:\\\\assets\\\\serum.png\""));
-        assert!(json.contains("\"video_source\": \""));
-        assert!(json.contains("assets\\\\naraya\\\\naraya-reference.mp4"));
+        assert!(json.contains("\"model_type\": \"phantom_1.3B\""));
+        assert!(json.contains("\"video_prompt_type\": \"I\""));
+        assert!(json.contains("\"image_refs\": ["));
+        let naraya_ref = json.find("naraya-tile.png").unwrap();
+        let product_ref = json.find("C:\\\\assets\\\\serum.png").unwrap();
+        assert!(naraya_ref < product_ref);
+        assert!(!json.contains("\"image_start\""));
+        assert!(!json.contains("\"video_source\""));
+        assert!(!json.contains("\"image_prompt_type\""));
     }
 
     #[test]
-    fn preflight_reports_missing_and_incomplete_model_weights() {
+    fn ti2v_rejects_locked_subject_and_product_reference_pair() {
+        let mut job = sample_compiled_job();
+        job.keyframe = ResolvedKeyframe::ProductAndNarayaReferences {
+            product_image_path: r"C:\assets\serum.png".into(),
+            naraya_identity_path: r"C:\repo\naraya-tile.png".into(),
+        };
+        let error = build_settings_json(&job, None).unwrap_err().to_string();
+        assert!(error.contains("Pilih profil Phantom 1.3B"));
+    }
+
+    #[test]
+    fn preflight_recursively_rejects_incomplete_and_locked_downloads() {
         let root = std::env::temp_dir().join(format!(
             "naraya_provider_ckpts_{}",
             SystemTime::now()
@@ -881,27 +933,26 @@ mod tests {
                 .as_nanos()
         ));
         let ckpts = root.join("ckpts");
-        std::fs::create_dir_all(&ckpts).unwrap();
-        std::fs::write(ckpts.join("wan2.2-ti2v-5b.safetensors"), b"weight").unwrap();
-        std::fs::write(ckpts.join("wan_2.1_vae.safetensors"), b"weight").unwrap();
-        std::fs::write(ckpts.join("mmaudio_large.safetensors"), b"weight").unwrap();
+        let nested = ckpts.join(".cache").join("huggingface").join("download");
+        std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(
-            ckpts.join("umt5-xxl-enc-bf16.safetensors.incomplete"),
+            nested.join("v1-44.pth.incomplete"),
             b"partial",
         )
         .unwrap();
+        std::fs::write(nested.join("synchformer_state_dict.pth.lock"), b"").unwrap();
 
-        let error = validate_required_weights(&ckpts, true)
+        let error = validate_required_weights(&ckpts, GenerationPath::Quality, true)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("UMT5 text encoder (unduhan .incomplete)"));
-        assert!(!error.contains("MMAudio"));
+        assert!(error.contains("v1-44.pth.incomplete"));
+        assert!(error.contains("synchformer_state_dict.pth.lock"));
 
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn preflight_does_not_require_mmaudio_when_sfx_is_disabled() {
+    fn preflight_requires_nonempty_exact_mmaudio_weights_when_sfx_is_enabled() {
         let root = std::env::temp_dir().join(format!(
             "naraya_provider_ckpts_{}",
             SystemTime::now()
@@ -910,16 +961,101 @@ mod tests {
                 .as_nanos()
         ));
         let ckpts = root.join("ckpts");
-        std::fs::create_dir_all(&ckpts).unwrap();
+        let mmaudio = ckpts.join("mmaudio");
+        std::fs::create_dir_all(&mmaudio).unwrap();
         std::fs::write(ckpts.join("wan2.2-ti2v-5b.safetensors"), b"weight").unwrap();
-        std::fs::write(ckpts.join("umt5-xxl-enc-bf16.safetensors"), b"weight").unwrap();
+        std::fs::create_dir_all(ckpts.join("umt5-xxl")).unwrap();
+        std::fs::write(
+            ckpts.join("umt5-xxl").join("models_t5_umt5-xxl.safetensors"),
+            b"weight",
+        )
+        .unwrap();
         std::fs::write(ckpts.join("wan_2.1_vae.safetensors"), b"weight").unwrap();
+        std::fs::write(mmaudio.join("synchformer_state_dict.pth"), b"weight").unwrap();
+        std::fs::write(mmaudio.join("v1-44.pth"), b"weight").unwrap();
 
-        assert!(validate_required_weights(&ckpts, false).is_ok());
-        assert!(validate_required_weights(&ckpts, true)
+        assert!(validate_required_weights(&ckpts, GenerationPath::Quality, false).is_ok());
+        assert!(validate_required_weights(&ckpts, GenerationPath::Quality, true).is_ok());
+
+        std::fs::write(mmaudio.join("v1-44.pth"), b"").unwrap();
+        let error = validate_required_weights(&ckpts, GenerationPath::Quality, true)
             .unwrap_err()
-            .to_string()
-            .contains("MMAudio (belum terpasang)"));
+            .to_string();
+        assert!(error.contains("MMAudio v1-44.pth (belum terpasang atau kosong)"));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_sfx_weight_stops_before_creating_settings_or_spawning_wangp() {
+        let root = std::env::temp_dir().join(format!(
+            "naraya_provider_sfx_preflight_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ckpts = root.join("ckpts");
+        let output_dir = root.join("output");
+        let mmaudio = ckpts.join("mmaudio");
+        std::fs::create_dir_all(&mmaudio).unwrap();
+        std::fs::create_dir_all(ckpts.join("umt5-xxl")).unwrap();
+        std::fs::write(ckpts.join("wan2.2-ti2v-5b.safetensors"), b"weight").unwrap();
+        std::fs::write(ckpts.join("Wan2.2_VAE.safetensors"), b"weight").unwrap();
+        std::fs::write(
+            ckpts.join("umt5-xxl").join("models_t5_umt5-xxl.safetensors"),
+            b"weight",
+        )
+        .unwrap();
+        std::fs::write(mmaudio.join("synchformer_state_dict.pth"), b"weight").unwrap();
+
+        let provider = WanGpProvider {
+            wangp_dir: Some(root.clone()),
+            output_dir: output_dir.clone(),
+            dry_run: false,
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            audio: Some(AudioSpec {
+                vo_enabled: false,
+                sfx_enabled: true,
+                ..AudioSpec::default()
+            }),
+        };
+        let error = provider
+            .generate_with_progress(
+                &sample_compiled_job(),
+                JobId(2),
+                &NoopProgressSink,
+                &NeverCancel,
+            )
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("MMAudio v1-44.pth"));
+        assert!(!error.contains("wgp.py tidak ditemukan"));
+        assert!(!output_dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preflight_requires_phantom_weights_for_reference_jobs() {
+        let root = std::env::temp_dir().join(format!(
+            "naraya_provider_phantom_ckpts_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ckpts = root.join("ckpts");
+        std::fs::create_dir_all(ckpts.join("umt5-xxl")).unwrap();
+        std::fs::write(ckpts.join("wan2.2_text2video_5B.safetensors"), b"weight").unwrap();
+        std::fs::write(ckpts.join("Wan2.2_VAE.safetensors"), b"weight").unwrap();
+        std::fs::write(ckpts.join("umt5-xxl").join("umt5.safetensors"), b"weight").unwrap();
+
+        let error =
+            validate_required_weights(&ckpts, GenerationPath::Phantom13B, false)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("Phantom 1.3B (belum terpasang atau kosong)"));
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -953,7 +1089,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("UMT5 text encoder"));
+        assert!(error.contains("Wan 2.2 TI2V"));
         assert!(!output_dir.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
