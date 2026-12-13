@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/naraya-core",
+    "crates/naraya-assets",
+    "crates/naraya-storage",
+    "crates/naraya-agent",
+    "crates/naraya-translator",
+    "crates/naraya-provider",
+    "crates/naraya-workflow",
+    "crates/naraya-ui",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+publish = false
