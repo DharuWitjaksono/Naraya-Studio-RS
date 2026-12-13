@@ -1,0 +1,9 @@
+[package]
+name = "naraya-assets"
+description = "Pengelola aset lokal NARAYA STUDIO: Product multi-angle, Naraya Identity Lock, dan validasi file."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+naraya-core = { path = "../naraya-core" }

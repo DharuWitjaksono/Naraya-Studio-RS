@@ -1,0 +1,10 @@
+[package]
+name = "naraya-provider"
+description = "Adapter Video Engine & Hardware Monitor lokal NARAYA STUDIO (nvidia-smi, model discovery, WanGP MCP boundary)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+naraya-core = { path = "../naraya-core" }
+naraya-translator = { path = "../naraya-translator" }

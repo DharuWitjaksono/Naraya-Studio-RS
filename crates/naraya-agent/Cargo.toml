@@ -1,0 +1,9 @@
+[package]
+name = "naraya-agent"
+description = "Adapter AI Agent lokal NARAYA STUDIO (PoC Qwen3.5-4B, structured plan & tool allowlist)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+naraya-core = { path = "../naraya-core" }

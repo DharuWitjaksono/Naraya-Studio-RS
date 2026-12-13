@@ -1,0 +1,8 @@
+[package]
+name = "naraya-core"
+description = "Tipe domain dan kontrak antarmodul NARAYA STUDIO (tanpa dependensi eksternal)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
