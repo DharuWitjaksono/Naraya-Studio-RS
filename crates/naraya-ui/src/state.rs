@@ -9,7 +9,9 @@ use naraya_core::{
 };
 use naraya_provider::{LocalModelRegistry, NvidiaHardwareMonitor, WanGpProvider};
 use naraya_storage::{AppSettings, GenerationRecord, LocalStore};
-use naraya_translator::{AttentionBackend, GenerationPath};
+use naraya_translator::{
+    AttentionBackend, GenerationPath, PHANTOM_1_3B_MODEL_ID,
+};
 use naraya_workflow::{AtomicCancelToken, GenerationQueue, Workflow};
 use std::path::PathBuf;
 
@@ -123,9 +125,9 @@ impl Default for UiState {
         }
         let selected_model = installed_models
             .iter()
-            .find(|m| m.display_name.contains("5B"))
-            .or_else(|| installed_models.first())
-            .map(|m| m.display_name.clone());
+            .find(|m| m.id.to_ascii_lowercase().contains("phantom"))
+            .map(|m| m.id.clone())
+            .or_else(|| Some(PHANTOM_1_3B_MODEL_ID.into()));
 
         UiState {
             layout: ScreenLayout::Workspace,
@@ -334,7 +336,11 @@ impl UiState {
             product,
             naraya: NarayaAvatarRef {
                 identity_locked: true,
-                face_ref: "assets/naraya/naraya-reference.mp4".into(),
+                face_ref: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("assets")
+                    .join("naraya-tile.png")
+                    .to_string_lossy()
+                    .into_owned(),
                 body_outfit_ref: None,
                 pose_expression_note: None,
             },
@@ -344,11 +350,14 @@ impl UiState {
             estimated_vram_mb: 7500,
         };
 
-        let path = if self
+        let selected = self
             .selected_model
             .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("fastwan"))
-        {
+            .unwrap_or(PHANTOM_1_3B_MODEL_ID)
+            .to_ascii_lowercase();
+        let path = if selected.contains("phantom") {
+            GenerationPath::Phantom13B
+        } else if selected.contains("fastwan") {
             GenerationPath::FastWan
         } else {
             GenerationPath::Quality
@@ -518,6 +527,15 @@ mod tests {
         s.generate();
         assert!(s.notice.is_none());
         assert!(s.job_status.is_none());
+    }
+
+    #[test]
+    fn locked_subject_defaults_to_reference_capable_model_profile() {
+        let state = UiState::default();
+        assert!(state
+            .selected_model
+            .as_deref()
+            .is_some_and(|model| model.to_ascii_lowercase().contains("phantom")));
     }
 
     #[test]

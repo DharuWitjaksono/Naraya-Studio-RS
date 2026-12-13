@@ -11,14 +11,109 @@ pub enum SupportLevel {
     NotVerified,
 }
 
-/// Jalur generasi Wan 2.2 TI2V 5B pada RTX 2060 Super 8 GB.
+pub fn translate_prompt_to_english(prompt: &str) -> Result<String, NarayaError> {
+    let mut translated = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (source, target) in [
+        ("baju yang di pakainya", "the outfit she is wearing"),
+        ("baju yang dipakainya", "the outfit she is wearing"),
+        ("yang di pakainya", "that she is wearing"),
+        ("yang dipakainya", "that she is wearing"),
+        ("berputar untuk menampilkan", "turns to reveal"),
+        ("berputar untuk menunjukkan", "turns to show"),
+        ("kamera orbit halus mengelilingi", "the camera smoothly orbits around"),
+        ("memperlihatkan", "showcases"),
+        ("menampilkan", "showcases"),
+        ("menunjukkan", "shows"),
+        ("kamera mengorbit", "the camera orbits"),
+        ("kamera bergerak", "the camera moves"),
+        ("secara perlahan", "slowly"),
+        ("sambil tersenyum", "while smiling"),
+        ("di studio", "in a studio"),
+        ("berputar", "turns around"),
+        ("memegang", "holds"),
+        ("mengenakan", "wears"),
+        ("memakai", "wears"),
+        ("berjalan", "walks"),
+        ("berbicara", "speaks"),
+        ("tersenyum", "smiles"),
+        ("membuka", "opens"),
+        ("menutup", "closes"),
+        ("mengangkat", "lifts"),
+        ("baju", "outfit"),
+        ("dengan", "with"),
+        ("untuk", "to"),
+        ("sambil", "while"),
+    ] {
+        translated = replace_phrase_case_insensitive(&translated, source, target);
+    }
+    translated = translated.split_whitespace().collect::<Vec<_>>().join(" ");
+    const INDONESIAN_MARKERS: &[&str] = &[
+        "agar", "atau", "bahwa", "bukan", "dan", "dari", "dengan", "di", "ia", "ini", "itu",
+        "juga", "ke", "karena", "kamera", "lalu", "mereka", "oleh", "pada", "sambil", "sangat",
+        "secara", "sedang", "sehingga", "serta", "tanpa", "untuk", "yang", "berlari", "berjalan",
+        "berputar", "berbicara", "mengangkat", "menghadap", "mengelilingi", "membuka", "memegang",
+        "memakai", "menutup", "menunjukkan", "menampilkan", "mengenakan", "memperlihatkan",
+        "tersenyum", "baju", "halus", "perlahan",
+    ];
+    if translated
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|word| INDONESIAN_MARKERS.contains(&word.to_ascii_lowercase().as_str()))
+    {
+        return Err(NarayaError::InvalidInput(
+            "Prompt contains Indonesian wording outside the built-in translation map; rewrite it in English before generating.".into(),
+        ));
+    }
+    if let Some(first) = translated.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    Ok(translated)
+}
+
+fn replace_phrase_case_insensitive(input: &str, phrase: &str, replacement: &str) -> String {
+    let mut remaining = input;
+    let mut output = String::with_capacity(input.len());
+    loop {
+        let lower = remaining.to_ascii_lowercase();
+        let Some(index) = lower.find(phrase) else {
+            output.push_str(remaining);
+            break;
+        };
+        let end = index + phrase.len();
+        let before_is_boundary = index == 0
+            || !remaining[..index]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let after_is_boundary = end == remaining.len()
+            || !remaining[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if before_is_boundary && after_is_boundary {
+            output.push_str(&remaining[..index]);
+            output.push_str(replacement);
+            remaining = &remaining[end..];
+        } else {
+            let skip = index + remaining[index..].chars().next().unwrap().len_utf8();
+            output.push_str(&remaining[..skip]);
+            remaining = &remaining[skip..];
+        }
+    }
+    output
+}
+
+/// Profil generasi WanGP yang dipilih untuk pekerjaan video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationPath {
     /// Jalur A: Kualitas penuh (50 steps, UniPC, CFG 5, Flow Shift 5).
     Quality,
     /// Jalur B: Kecepatan via preset `ti2v_2_2_fastwan.json` (3 steps, CFG 1, Flow Shift 3).
     FastWan,
+    /// Reference-conditioned WanGP Phantom 1.3B; lower-memory profile for subject + product refs.
+    Phantom13B,
 }
+
+pub const PHANTOM_1_3B_MODEL_ID: &str = "phantom_1.3B";
 
 /// Backend attention aman untuk arsitektur Turing (RTX 20XX).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,16 +155,30 @@ impl ModelCapabilityRegistry {
             recommended_memory_profile: 4,
         }
     }
+
+    pub fn wan21_phantom_1_3b() -> ModelCapabilities {
+        ModelCapabilities {
+            model_id: PHANTOM_1_3B_MODEL_ID.into(),
+            architecture: "phantom_1.3B".into(),
+            max_text_tokens: 512,
+            max_image_inputs: 2,
+            image_to_video: SupportLevel::Supported,
+            style_preset_native: SupportLevel::PartiallySupported,
+            product_plus_naraya_native: SupportLevel::Supported,
+            native_audio: SupportLevel::NotSupported,
+            teacache_supported: false,
+            recommended_memory_profile: 4,
+        }
+    }
 }
 
 /// Rencana input gambar setelah diselesaikan oleh `InputAssetResolver`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedKeyframe {
     ProductOnly { product_image_path: String },
-    ComposedProductAndNaraya {
+    ProductAndNarayaReferences {
         product_image_path: String,
-        naraya_face_ref: String,
-        requires_composite: bool,
+        naraya_identity_path: String,
     },
 }
 
@@ -104,7 +213,12 @@ impl WorkflowPlanner {
         path: GenerationPath,
         attention: AttentionBackend,
     ) -> Result<CompiledWanGpJob, NarayaError> {
-        let caps = ModelCapabilityRegistry::wan22_ti2v_5b_quanto();
+        let caps = match path {
+            GenerationPath::Phantom13B => ModelCapabilityRegistry::wan21_phantom_1_3b(),
+            GenerationPath::Quality | GenerationPath::FastWan => {
+                ModelCapabilityRegistry::wan22_ti2v_5b_quanto()
+            }
+        };
         let mut warnings = Vec::new();
 
         let product = spec.product.as_ref().ok_or_else(|| {
@@ -115,18 +229,19 @@ impl WorkflowPlanner {
         spec.output.validate()?;
         spec.brief.validate()?;
 
-        // 1. InputAssetResolver: TI2V 5B menerima 1 slot gambar awal.
+        // 1. Resolve the product and locked subject references independently.
         let prod_img = product.image_paths[0].clone();
         let include_naraya = spec.naraya.identity_locked;
         let keyframe = if include_naraya {
-            warnings.push(
-                "TI2V 5B mendukung 1 gambar awal: Product + Naraya perlu dikomposisikan menjadi 1 keyframe."
-                    .into(),
-            );
-            ResolvedKeyframe::ComposedProductAndNaraya {
+            if path != GenerationPath::Phantom13B {
+                warnings.push(
+                    "Referensi Naraya dan produk memerlukan profil Phantom 1.3B; TI2V 5B tidak menerima keduanya sebagai referensi subjek."
+                        .into(),
+                );
+            }
+            ResolvedKeyframe::ProductAndNarayaReferences {
                 product_image_path: prod_img,
-                naraya_face_ref: spec.naraya.face_ref.clone(),
-                requires_composite: true,
+                naraya_identity_path: spec.naraya.face_ref.clone(),
             }
         } else {
             ResolvedKeyframe::ProductOnly {
@@ -135,7 +250,7 @@ impl WorkflowPlanner {
         };
 
         // 2. PromptCompiler: gabungkan produk, gaya, bahasa, dan instruksi gerak.
-        let compiled_prompt = compile_prompt(spec, caps.max_text_tokens);
+        let compiled_prompt = compile_prompt(spec, caps.max_text_tokens)?;
 
         // 3. ParameterMapper: petakan resolusi & frame count (4n+1) aman untuk 8 GB VRAM.
         let (width, height) = map_resolution(&spec.output.aspect_ratio, &spec.output.resolution, &mut warnings);
@@ -148,6 +263,7 @@ impl WorkflowPlanner {
         let (inference_steps, sampler, guidance_scale, flow_shift) = match path {
             GenerationPath::Quality => (50, "UniPC".to_string(), 5.0, 5.0),
             GenerationPath::FastWan => (3, "UniPC".to_string(), 1.0, 3.0),
+            GenerationPath::Phantom13B => (30, "UniPC".to_string(), 5.0, 5.0),
         };
 
         Ok(CompiledWanGpJob {
@@ -186,25 +302,25 @@ fn style_phrase(style: Option<StylePreset>) -> &'static str {
     }
 }
 
-fn compile_prompt(spec: &JobSpec, max_tokens: usize) -> String {
+fn compile_prompt(spec: &JobSpec, max_tokens: usize) -> Result<String, NarayaError> {
+    let translated_instruction = translate_prompt_to_english(&spec.brief.instruction)?;
     let prod_ctx = match &spec.product {
         Some(p) if !p.description.trim().is_empty() => format!("{}: {}", p.name.trim(), p.description.trim()),
         Some(p) => p.name.trim().to_string(),
         None => String::new(),
     };
     let raw = format!(
-        "{}. {}. Product: {}. Language context: {}. One continuous shot, stable product proportions, no cuts.",
-        spec.brief.instruction.trim(),
+        "{}. {}. Product: {}. Reference image 1 is Naraya and must preserve her locked identity; Reference image 2 is @Product_01 and defines the product or outfit. One continuous shot, stable product proportions, no cuts.",
+        translated_instruction,
         style_phrase(spec.style),
-        prod_ctx,
-        spec.language.prompt_lang
+        prod_ctx
     );
     // Batasi panjang karakter aman agar tetap di bawah 512 token UMT5-XXL.
     let max_chars = max_tokens.saturating_mul(3);
     if raw.chars().count() > max_chars {
-        raw.chars().take(max_chars).collect()
+        Ok(raw.chars().take(max_chars).collect())
     } else {
-        raw
+        Ok(raw)
     }
 }
 
@@ -275,6 +391,9 @@ mod tests {
         let compiled = WorkflowPlanner::translate(&spec, GenerationPath::Quality, AttentionBackend::SageAttention1)
             .expect("harus berhasil diterjemahkan");
 
+        assert!(compiled
+            .compiled_prompt
+            .contains("The camera smoothly orbits around @Product_01"));
         assert_eq!(compiled.width, 832);
         assert_eq!(compiled.height, 480);
         assert_eq!(compiled.video_length_frames, 49);
@@ -295,7 +414,10 @@ mod tests {
         assert_eq!(compiled.video_length_frames, 121);
         assert_eq!(compiled.width, 1280);
         assert_eq!(compiled.height, 704);
-        assert!(matches!(compiled.keyframe, ResolvedKeyframe::ComposedProductAndNaraya { .. }));
+        assert!(matches!(
+            compiled.keyframe,
+            ResolvedKeyframe::ProductAndNarayaReferences { .. }
+        ));
         assert!(compiled.warnings.len() >= 2);
     }
 
@@ -308,11 +430,58 @@ mod tests {
 
         assert!(matches!(
             compiled.keyframe,
-            ResolvedKeyframe::ComposedProductAndNaraya {
-                ref naraya_face_ref,
-                requires_composite: true,
+            ResolvedKeyframe::ProductAndNarayaReferences {
+                ref naraya_identity_path,
                 ..
-            } if naraya_face_ref == "naraya-tile.png"
+            } if naraya_identity_path == "naraya-tile.png"
         ));
+    }
+
+    #[test]
+    fn indonesia_prompt_is_normalized_to_english_and_preserves_product_mention() {
+        assert_eq!(
+            translate_prompt_to_english(
+                "Naraya berputar untuk menampilkan baju yang di pakainya"
+            )
+            .unwrap(),
+            "Naraya turns to reveal the outfit she is wearing"
+        );
+        assert_eq!(
+            translate_prompt_to_english("Naraya memegang @Product_01 sambil tersenyum").unwrap(),
+            "Naraya holds @Product_01 while smiling"
+        );
+    }
+
+    #[test]
+    fn unsupported_indonesian_prompt_is_rejected_instead_of_sent_raw() {
+        let error = translate_prompt_to_english("Naraya berlari di taman").unwrap_err();
+        assert!(error.to_string().contains("rewrite it in English"));
+
+        let spec = sample_job(2, "480P", "Naraya berlari di taman");
+        let error = WorkflowPlanner::translate(&spec, GenerationPath::Phantom13B, AttentionBackend::Sdpa)
+            .unwrap_err();
+        assert!(error.to_string().contains("rewrite it in English"));
+    }
+
+    #[test]
+    fn phantom_profile_compiles_two_reference_inputs() {
+        let compiled = WorkflowPlanner::translate(
+            &sample_job(5, "480P", "Naraya berputar untuk menampilkan baju yang di pakainya"),
+            GenerationPath::Phantom13B,
+            AttentionBackend::Sdpa,
+        )
+        .expect("Phantom reference profile should translate");
+
+        assert_eq!(compiled.model_id, PHANTOM_1_3B_MODEL_ID);
+        assert!(compiled.compiled_prompt.contains(
+            "Naraya turns to reveal the outfit she is wearing"
+        ));
+        assert!(compiled
+            .compiled_prompt
+            .contains("Reference image 1 is Naraya"));
+        assert!(compiled
+            .compiled_prompt
+            .contains("Reference image 2 is @Product_01"));
+        assert_eq!(compiled.inference_steps, 30);
     }
 }
