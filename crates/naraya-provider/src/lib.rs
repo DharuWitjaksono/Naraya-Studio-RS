@@ -205,6 +205,36 @@ impl WanGpProvider {
         Ok(cmd)
     }
 
+    fn validate_preflight(&self, job: &CompiledWanGpJob) -> Result<(), NarayaError> {
+        let root = self
+            .wangp_dir
+            .as_ref()
+            .ok_or_else(|| NarayaError::Provider("direktori WanGP belum dikonfigurasi".into()))?;
+        if !root.exists() {
+            return Err(NarayaError::Provider(format!(
+                "direktori WanGP tidak ditemukan: {}",
+                root.display()
+            )));
+        }
+
+        let ckpts = root.join("ckpts");
+        validate_required_weights(&ckpts, self.audio.as_ref().is_some_and(|a| a.sfx_enabled))?;
+
+        if let ResolvedKeyframe::ComposedProductAndNaraya {
+            naraya_face_ref, ..
+        } = &job.keyframe
+        {
+            let path = resolve_input_path(naraya_face_ref);
+            if !path.is_file() {
+                return Err(NarayaError::Provider(format!(
+                    "video referensi Naraya tidak ditemukan: {}. Pastikan assets/naraya/naraya-reference.mp4 tersedia di folder aplikasi.",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Membangun perintah FFmpeg Tahap 4/4 untuk mencampur Voice-Over Naraya (100%) + MMAudio SFX (`sfx_balance_pct`%).
     pub fn build_ffmpeg_mix_command(
         &self,
@@ -259,20 +289,39 @@ pub fn build_settings_json(job: &CompiledWanGpJob, audio: Option<&AudioSpec>) ->
         naraya_translator::GenerationPath::Quality => "ti2v_2_2",
         naraya_translator::GenerationPath::FastWan => "ti2v_2_2_fastwan",
     };
-    let image_start = match &job.keyframe {
-        ResolvedKeyframe::ProductOnly { product_image_path } => product_image_path.as_str(),
+    let (image_start, reference_video, image_prompt_type) = match &job.keyframe {
+        ResolvedKeyframe::ProductOnly { product_image_path } => {
+            (product_image_path.as_str(), None, "S")
+        }
         ResolvedKeyframe::ComposedProductAndNaraya {
-            product_image_path, ..
-        } => product_image_path.as_str(),
+            product_image_path,
+            naraya_face_ref,
+            ..
+        } => (
+            product_image_path.as_str(),
+            Some(naraya_face_ref.as_str()),
+            "SV",
+        ),
     };
     let negative_prompt = "face drift, deformed face, distorted eyes, blurry face, watermark";
     let resolution = format!("{}x{}", job.width, job.height);
+    let image_start = resolve_input_path(image_start);
 
     let mut fields = vec![
         format!("  \"model_type\": \"{}\"", json_escape(model_type)),
         format!("  \"prompt\": \"{}\"", json_escape(&job.compiled_prompt)),
-        format!("  \"negative_prompt\": \"{}\"", json_escape(negative_prompt)),
-        format!("  \"image_start\": \"{}\"", json_escape(image_start)),
+        format!(
+            "  \"negative_prompt\": \"{}\"",
+            json_escape(negative_prompt)
+        ),
+        format!(
+            "  \"image_prompt_type\": \"{}\"",
+            json_escape(image_prompt_type)
+        ),
+        format!(
+            "  \"image_start\": \"{}\"",
+            json_escape(&image_start.to_string_lossy())
+        ),
         format!("  \"resolution\": \"{}\"", json_escape(&resolution)),
         format!("  \"video_length\": {}", job.video_length_frames),
         format!("  \"force_fps\": \"{}\"", job.fps),
@@ -281,6 +330,14 @@ pub fn build_settings_json(job: &CompiledWanGpJob, audio: Option<&AudioSpec>) ->
         format!("  \"flow_shift\": {:.1}", job.flow_shift),
         format!("  \"batch_size\": {}", job.batch_size),
     ];
+
+    if let Some(video) = reference_video {
+        let video = resolve_input_path(video);
+        fields.push(format!(
+            "  \"video_source\": \"{}\"",
+            json_escape(&video.to_string_lossy())
+        ));
+    }
 
     if let Some(a) = audio {
         if a.sfx_enabled {
@@ -295,6 +352,138 @@ pub fn build_settings_json(job: &CompiledWanGpJob, audio: Option<&AudioSpec>) ->
     }
 
     format!("{{\n{}\n}}\n", fields.join(",\n"))
+}
+
+fn resolve_input_path(path: &str) -> PathBuf {
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}
+
+fn validate_required_weights(ckpts: &Path, require_mmaudio: bool) -> Result<(), NarayaError> {
+    let requirements = [
+        ("Wan 2.2 TI2V", &["ti2v", "wan2.2", "wan2_2"][..]),
+        ("UMT5 text encoder", &["umt5"][..]),
+        ("Wan VAE", &["vae"][..]),
+    ];
+    let mut complete = vec![false; requirements.len() + usize::from(require_mmaudio)];
+    let mut incomplete = vec![false; complete.len()];
+    let mut pending = vec![ckpts.to_path_buf()];
+
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|error| {
+            NarayaError::Provider(format!(
+                "tidak dapat memeriksa folder model WanGP {}: {error}",
+                dir.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                NarayaError::Provider(format!(
+                    "gagal membaca daftar model WanGP {}: {error}",
+                    dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|error| {
+                NarayaError::Provider(format!(
+                    "gagal memeriksa file model WanGP {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if file_type.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            let is_incomplete = lower.ends_with(".incomplete");
+            let is_weight = is_weight_file(&lower);
+            for (index, (_, markers)) in requirements.iter().enumerate() {
+                if markers.iter().any(|marker| lower.contains(marker)) {
+                    if is_incomplete {
+                        incomplete[index] = true;
+                    } else if is_weight {
+                        let metadata = std::fs::metadata(&path).map_err(|error| {
+                            NarayaError::Provider(format!(
+                                "gagal memeriksa ukuran file model {}: {error}",
+                                path.display()
+                            ))
+                        })?;
+                        if metadata.len() > 0 {
+                            complete[index] = true;
+                        }
+                    }
+                }
+            }
+            if require_mmaudio && lower.contains("mmaudio") {
+                let index = requirements.len();
+                if is_incomplete {
+                    incomplete[index] = true;
+                } else if is_weight {
+                    let metadata = std::fs::metadata(&path).map_err(|error| {
+                        NarayaError::Provider(format!(
+                            "gagal memeriksa ukuran file model {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                    if metadata.len() > 0 {
+                        complete[index] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut missing = Vec::new();
+    for (index, (label, _)) in requirements.iter().enumerate() {
+        if !complete[index] {
+            missing.push(format!(
+                "{label}{}",
+                if incomplete[index] {
+                    " (unduhan .incomplete)"
+                } else {
+                    " (belum terpasang)"
+                }
+            ));
+        }
+    }
+    if require_mmaudio {
+        let index = requirements.len();
+        if !complete[index] {
+            missing.push(format!(
+                "MMAudio{}",
+                if incomplete[index] {
+                    " (unduhan .incomplete)"
+                } else {
+                    " (belum terpasang)"
+                }
+            ));
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(NarayaError::Provider(format!(
+            "Model WanGP belum siap di {}: {}. Lengkapi atau ulangi unduhan melalui Model Manager WanGP, lalu coba Generate lagi.",
+            ckpts.display(),
+            missing.join(", ")
+        )))
+    }
+}
+
+fn is_weight_file(path: &str) -> bool {
+    [".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf"]
+        .iter()
+        .any(|ext| path.ends_with(ext) || path.ends_with(&format!("{ext}.incomplete")))
 }
 
 fn json_escape(s: &str) -> String {
@@ -324,6 +513,7 @@ impl VideoProvider<CompiledWanGpJob> for WanGpProvider {
         progress: &dyn ProgressSink,
         cancel: &dyn CancelToken,
     ) -> Result<VideoResult, NarayaError> {
+        self.validate_preflight(plan)?;
         std::fs::create_dir_all(&self.output_dir).map_err(|e| {
             NarayaError::Provider(format!("gagal membuat folder output: {e}"))
         })?;
@@ -480,8 +670,9 @@ impl VideoProvider<CompiledWanGpJob> for WanGpProvider {
             .into_iter()
             .find(|p| audio.vo_enabled && p.exists());
 
-            let sfx_candidate = Some(self.output_dir.join("sfx_mmaudio.wav"))
-                .filter(|_| audio.sfx_enabled)
+            let sfx_candidate = audio
+                .sfx_enabled
+                .then_some(self.output_dir.join("sfx_mmaudio.wav"))
                 .filter(|p| p.exists());
 
             if vo_candidate.is_some() || sfx_candidate.is_some() {
@@ -656,11 +847,115 @@ mod tests {
         };
         let json = build_settings_json(&job, Some(&audio));
         assert!(json.contains("\"model_type\": \"ti2v_2_2\""));
+        assert!(json.contains("\"image_prompt_type\": \"S\""));
         assert!(json.contains("\"force_fps\": \"24\""));
         assert!(json.contains("C:\\\\assets\\\\serum.png"));
         assert!(json.contains("\\\"Serum\\\""));
         assert!(json.contains("\"postprocess_audio\": \"mmaudio\""));
         assert!(json.contains("\"postprocess_audio_prompt\": \"botol dibuka pelan\""));
+    }
+
+    #[test]
+    fn settings_pass_locked_naraya_video_and_product_as_supported_inputs() {
+        let mut job = sample_compiled_job();
+        job.keyframe = ResolvedKeyframe::ComposedProductAndNaraya {
+            product_image_path: r"C:\assets\serum.png".into(),
+            naraya_face_ref: r"assets\naraya\naraya-reference.mp4".into(),
+            requires_composite: true,
+        };
+        let json = build_settings_json(&job, None);
+
+        assert!(json.contains("\"image_prompt_type\": \"SV\""));
+        assert!(json.contains("\"image_start\": \"C:\\\\assets\\\\serum.png\""));
+        assert!(json.contains("\"video_source\": \""));
+        assert!(json.contains("assets\\\\naraya\\\\naraya-reference.mp4"));
+    }
+
+    #[test]
+    fn preflight_reports_missing_and_incomplete_model_weights() {
+        let root = std::env::temp_dir().join(format!(
+            "naraya_provider_ckpts_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ckpts = root.join("ckpts");
+        std::fs::create_dir_all(&ckpts).unwrap();
+        std::fs::write(ckpts.join("wan2.2-ti2v-5b.safetensors"), b"weight").unwrap();
+        std::fs::write(ckpts.join("wan_2.1_vae.safetensors"), b"weight").unwrap();
+        std::fs::write(ckpts.join("mmaudio_large.safetensors"), b"weight").unwrap();
+        std::fs::write(
+            ckpts.join("umt5-xxl-enc-bf16.safetensors.incomplete"),
+            b"partial",
+        )
+        .unwrap();
+
+        let error = validate_required_weights(&ckpts, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("UMT5 text encoder (unduhan .incomplete)"));
+        assert!(!error.contains("MMAudio"));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preflight_does_not_require_mmaudio_when_sfx_is_disabled() {
+        let root = std::env::temp_dir().join(format!(
+            "naraya_provider_ckpts_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ckpts = root.join("ckpts");
+        std::fs::create_dir_all(&ckpts).unwrap();
+        std::fs::write(ckpts.join("wan2.2-ti2v-5b.safetensors"), b"weight").unwrap();
+        std::fs::write(ckpts.join("umt5-xxl-enc-bf16.safetensors"), b"weight").unwrap();
+        std::fs::write(ckpts.join("wan_2.1_vae.safetensors"), b"weight").unwrap();
+
+        assert!(validate_required_weights(&ckpts, false).is_ok());
+        assert!(validate_required_weights(&ckpts, true)
+            .unwrap_err()
+            .to_string()
+            .contains("MMAudio (belum terpasang)"));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generate_stops_at_preflight_before_creating_settings_or_spawning_wangp() {
+        let root = std::env::temp_dir().join(format!(
+            "naraya_provider_preflight_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let output_dir = root.join("output");
+        std::fs::create_dir_all(root.join("ckpts")).unwrap();
+        let provider = WanGpProvider {
+            wangp_dir: Some(root.clone()),
+            output_dir: output_dir.clone(),
+            dry_run: false,
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            audio: None,
+        };
+
+        let error = provider
+            .generate_with_progress(
+                &sample_compiled_job(),
+                JobId(1),
+                &NoopProgressSink,
+                &NeverCancel,
+            )
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("UMT5 text encoder"));
+        assert!(!output_dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
